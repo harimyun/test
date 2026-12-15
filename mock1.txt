@@ -1,0 +1,440 @@
+1.
+Namespace cfg-v1 runs a Deployment web-api that currently receives no configuration.
+
+Create a ConfigMap web-config with the keys APP_MODE=production and LOG_LEVEL=info.
+Create a Secret web-secret with the key API_TOKEN=tok-8f3a.
+Update the Deployment so that every key of both objects becomes an environment variable of the api container, using envFrom (no per-key env entries).
+The pods must be running with the new configuration.
+
+▶
+Watch solution · 1:35
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n cfg-v1 create configmap web-config --from-literal=APP_MODE=production --from-literal=LOG_LEVEL=info
+kubectl -n cfg-v1 create secret generic web-secret --from-literal=API_TOKEN=tok-8f3a
+kubectl -n cfg-v1 patch deploy web-api --type=json -p '[{"op":"add","path":"/spec/template/spec/containers/0/envFrom","value":[{"configMapRef":{"name":"web-config"}},{"secretRef":{"name":"web-secret"}}]}]'
+kubectl -n cfg-v1 rollout status deploy/web-api
+kubectl -n cfg-v1 exec deploy/web-api -- printenv APP_MODE LOG_LEVEL API_TOKEN
+envFrom imports every key of the referenced object as a variable; a prefix can be added per entry when key names collide.
+
+2.
+In namespace jobs-v1 create a Job data-crunch:
+
+image busybox:1.36, command sh -c "echo crunching; sleep 5"
+it must run 4 completions, at most 2 at a time
+retries are limited to 3 (backoffLimit)
+the pod template must use restartPolicy: Never
+Let the Job run until all completions succeed.
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: data-crunch
+  namespace: jobs-v1
+spec:
+  completions: 4
+  parallelism: 2
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: data-crunch
+        image: busybox:1.36
+        command: ["sh", "-c", "echo crunching; sleep 5"]
+Copy
+kubectl apply -f job.yaml
+kubectl -n jobs-v1 wait --for=condition=complete job/data-crunch --timeout=120s
+completions is the total number of successful pods, parallelism how many run concurrently; four pods at two at a time takes two rounds of about 5 seconds.
+
+3.
+A monitoring agent in namespace ops-v1 needs read access to the cluster's nodes.
+
+Create a ServiceAccount node-viewer in ops-v1.
+Create a ClusterRole node-reader that allows get, list and watch on nodes (and nothing else).
+Bind it to the ServiceAccount with a ClusterRoleBinding named node-viewer-binding.
+Verify with kubectl auth can-i list nodes --as=system:serviceaccount:ops-v1:node-viewer and write the answer (yes) to /root/can-i-nodes.txt.
+
+▶
+Watch solution · 1:38
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n ops-v1 create sa node-viewer
+kubectl create clusterrole node-reader --verb=get,list,watch --resource=nodes
+kubectl create clusterrolebinding node-viewer-binding --clusterrole=node-reader --serviceaccount=ops-v1:node-viewer
+kubectl auth can-i list nodes --as=system:serviceaccount:ops-v1:node-viewer > /root/can-i-nodes.txt
+cat /root/can-i-nodes.txt
+Nodes are cluster-scoped, so a namespaced Role can never grant them; the binding subject for a ServiceAccount is written namespace:name.
+
+4.
+Pod batch-worker in namespace sa-v1 runs with ServiceAccount batch-sa but never talks to the API server, so its mounted token is a needless risk.
+
+Recreate batch-worker (same image, command, ServiceAccount) so that no ServiceAccount token is mounted into it (automountServiceAccountToken: false in the pod spec).
+Create a second ServiceAccount no-token-sa in sa-v1 that disables token automounting for every pod that uses it.
+Inside the pod, /var/run/secrets/kubernetes.io/serviceaccount must not exist.
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n sa-v1 delete pod batch-worker
+kubectl -n sa-v1 apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: batch-worker
+  labels:
+    app: batch-worker
+spec:
+  serviceAccountName: batch-sa
+  automountServiceAccountToken: false
+  containers:
+  - name: worker
+    image: busybox:1.36
+    command: ["sh", "-c", "while true; do sleep 30; done"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: no-token-sa
+automountServiceAccountToken: false
+EOF
+kubectl -n sa-v1 exec batch-worker -- ls /var/run/secrets/kubernetes.io/serviceaccount
+The pod-level field wins over the ServiceAccount-level one; a pod that already exists cannot be patched for this, it has to be recreated.
+
+5.
+The script /root/hello-src/app.sh must be packaged as a container image.
+
+Write /root/hello-src/Dockerfile:
+base image busybox:1.36
+copy app.sh to /app/app.sh
+set the environment variable APP_ENV=prod
+run /bin/sh /app/app.sh as the default command
+Build the image with podman and tag it hello:v2.
+Save the image to /root/hello-v2.tar in the OCI archive format.
+
+▶
+Watch solution · 1:32
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+cat > /root/hello-src/Dockerfile <<'EOF'
+FROM busybox:1.36
+COPY app.sh /app/app.sh
+ENV APP_ENV=prod
+CMD ["/bin/sh", "/app/app.sh"]
+EOF
+cd /root/hello-src && podman build -t hello:v2 .
+podman save --format oci-archive -o /root/hello-v2.tar hello:v2
+tar -tf /root/hello-v2.tar | head
+podman save defaults to the docker-archive format; --format oci-archive writes an oci-layout file and an index.json instead of
+
+
+6.
+Namespace bg-v1 runs Deployment shop-blue (nginx:1.25, labels app=shop, version=blue) behind Service shop, which selects app=shop,version=blue.
+
+Create Deployment shop-green with image nginx:1.27, 2 replicas, pod labels app=shop and version=green.
+Once green is available, switch Service shop to the green pods (selector version=green).
+Scale shop-blue to 0 replicas. Do not delete it.
+
+▶
+Watch solution · 1:37
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n bg-v1 get deploy shop-blue -o yaml | sed 's/shop-blue/shop-green/g; s/version: blue/version: green/g; s/nginx:1.25/nginx:1.27/' | kubectl apply -f -
+kubectl -n bg-v1 rollout status deploy/shop-green
+kubectl -n bg-v1 patch svc shop -p '{"spec":{"selector":{"app":"shop","version":"green"}}}'
+kubectl -n bg-v1 scale deploy shop-blue --replicas=0
+kubectl -n bg-v1 get endpoints shop
+Blue/green trades resource cost for an instant, reversible cut-over: flipping the selector back is the rollback.
+
+
+7.
+Pod mysql (label app=mysql, port 3306) runs in namespace shop. Namespace tools (label team=tools) runs pod dbclient (label app=dbclient).
+
+Create a NetworkPolicy mysql-allow in shop that:
+
+applies to the app=mysql pods and covers Ingress only,
+allows connections only from pods labelled app=dbclient in namespaces labelled team=tools (both conditions on the same source),
+allows only TCP port 3306.
+No other policy may exist in shop.
+
+
+▶
+Watch solution · 0:52
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mysql-allow
+  namespace: shop
+spec:
+  podSelector:
+    matchLabels:
+      app: mysql
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          team: tools
+      podSelector:
+        matchLabels:
+          app: dbclient
+    ports:
+    - protocol: TCP
+      port: 3306
+Copy
+kubectl apply -f mysql-allow.yaml
+kubectl -n shop describe networkpolicy mysql-allow
+A from element with both selectors is an AND; writing them as two elements (each starting with -) is an OR that lets every pod in tools and every app=dbclient pod anywhere reach the database.
+
+8.
+The manifest /root/fix-v1/web.yaml should create Deployment web in namespace fix-v1 but kubectl apply rejects it.
+
+Fix every error in that file (keep the name, namespace, labels, image nginx:1.25 and 2 replicas).
+Apply it. The Deployment must reach 2/2 available replicas.
+The corrected file must apply cleanly (kubectl apply --dry-run=server -f /root/fix-v1/web.yaml).
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+sed -i 's/kind: Deployement/kind: Deployment/; s/replicas: "2"/replicas: 2/; s/^      container:/      containers:/' /root/fix-v1/web.yaml
+kubectl apply -f /root/fix-v1/web.yaml
+kubectl -n fix-v1 rollout status deploy/web
+kubectl apply validates against the server schema, so an unknown field such as container is reported as a strict decoding error instead of being
+
+9.
+Deployment api in namespace roll-v1 has been updated twice; its history holds three revisions.
+
+Roll it back to revision 1 and wait until the rollout is complete.
+Pause the Deployment so that no further change triggers a rollout.
+Write the image the pods are running now (for example nginx:1.xx) to /root/roll-v1-image.txt.
+
+▶
+Watch solution · 1:33
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n roll-v1 rollout history deploy/api
+kubectl -n roll-v1 rollout undo deploy/api --to-revision=1
+kubectl -n roll-v1 rollout status deploy/api
+kubectl -n roll-v1 rollout pause deploy/api
+kubectl -n roll-v1 get deploy api -o jsonpath='{.spec.template.spec.containers[0].image}' > /root/roll-v1-image.txt
+A rollback is itself a new revision (4) that reuses revision 1's template; pausing before the rollout completes leaves the Deployment half migrated.
+
+
+10.
+Deployment agent in namespace probe-v1 writes the file /tmp/healthy once it is up. Add probes to its agent container:
+
+A liveness probe that runs the command cat /tmp/healthy every 10 seconds and restarts the container after 3 consecutive failures.
+A startup probe running the same command every 5 seconds, allowing up to 6 failures before the container is killed.
+The Deployment must stay available.
+
+
+▶
+Watch solution · 0:52
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n probe-v1 patch deploy agent --type=strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"agent",
+ "livenessProbe":{"exec":{"command":["cat","/tmp/healthy"]},"periodSeconds":10,"failureThreshold":3},
+ "startupProbe":{"exec":{"command":["cat","/tmp/healthy"]},"periodSeconds":5,"failureThreshold":6}}]}}}}'
+kubectl -n probe-v1 rollout status deploy/agent
+While a startup probe is defined, liveness and readiness probes are disabled until it succeeds once, so a slow-starting container is not killed by its liveness probe.
+
+11.
+Deployment uploader in namespace sec-v1 mounts an emptyDir at /data.
+
+At pod level set runAsUser: 1001, runAsGroup: 2002 and fsGroup: 3003.
+At container level drop all Linux capabilities.
+From inside the running pod, record the output of id -u in /root/uploader-uid.txt.
+
+▶
+Watch solution · 1:32
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n sec-v1 patch deploy uploader --type=strategic -p '{"spec":{"template":{"spec":{
+ "securityContext":{"runAsUser":1001,"runAsGroup":2002,"fsGroup":3003},
+ "containers":[{"name":"uploader","securityContext":{"capabilities":{"drop":["ALL"]}}}]}}}}'
+kubectl -n sec-v1 rollout status deploy/uploader
+kubectl -n sec-v1 exec deploy/uploader -- id -u > /root/uploader-uid.txt
+kubectl -n sec-v1 exec deploy/uploader -- sh -c 'id; stat -c %g /data'
+fsGroup changes the group of volumes so a non-root process can write to them; runAsGroup is the primary group of the process itself.
+
+
+12.
+Service catalog in namespace svc-v1 has no endpoints although the two catalog pods are Running and Ready.
+
+Find the mismatch and fix the Service (do not touch the Deployment). kubectl get endpoints catalog -n svc-v1 must list both pod IPs on port 80.
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n svc-v1 get endpoints catalog
+kubectl -n svc-v1 patch svc catalog --type=json -p '[{"op":"replace","path":"/spec/ports/0/targetPort","value":"http"}]'
+kubectl -n svc-v1 get endpoints catalog
+A named targetPort is resolved per pod against containers[].ports[].name; a pod without that name is silently left out of the Endpoints.
+
+13.
+Deployment api in namespace np-v1 runs pods labelled app=api and tier=backend on port 80.
+
+Create a Service api-internal in np-v1:
+
+type ClusterIP, selecting both labels app=api and tier=backend
+listening on port 8080, forwarding to container port 80 (TCP)
+session affinity ClientIP with a 600 second timeout
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-internal
+  namespace: np-v1
+spec:
+  type: ClusterIP
+  selector:
+    app: api
+    tier: backend
+  ports:
+  - protocol: TCP
+    port: 8080
+    targetPort: 80
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 600
+Copy
+kubectl apply -f svc.yaml
+kubectl -n np-v1 get endpoints api-internal
+Session affinity is implemented by kube-proxy per client IP; the default timeout is 3 hours (10800s), which is why the task pins it explicitly.
+
+14
+
+Namespace ing-v1 runs Service web (port 80) and Service api (port 8080). An NGINX ingress controller (class nginx) is installed.
+
+Create an Ingress fanout in ing-v1 for host app.ing-v1.local:
+
+path / (Prefix) goes to web:80
+path /api (Prefix) goes to api:8080
+add the annotation nginx.ingress.kubernetes.io/rewrite-target: /
+it must use ingressClassName: nginx
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n ing-v1 create ingress fanout --class=nginx \
+  --rule="app.ing-v1.local/*=web:80" \
+  --rule="app.ing-v1.local/api*=api:8080" \
+  --annotation nginx.ingress.kubernetes.io/rewrite-target=/
+kubectl -n ing-v1 get ingress fanout
+kubectl create ingress turns /api* into path: /api with pathType: Prefix; the longest matching prefix wins, so /api/users reaches the api Service.
+
+
+15.
+
+Ingress portal in namespace fix-ing-v1 should serve http://portal.fix-ing-v1.local/ and every path below it through Service portal:80, but requests never reach the application.
+
+Fix the Ingress in place. Requirements: host portal.fix-ing-v1.local, path / with pathType: Prefix, backend portal:80, class nginx.
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n fix-ing-v1 patch ingress portal --type=json -p '[
+ {"op":"replace","path":"/spec/rules/0/host","value":"portal.fix-ing-v1.local"},
+ {"op":"replace","path":"/spec/rules/0/http/paths/0/pathType","value":"Prefix"}]'
+kubectl -n fix-ing-v1 describe ingress portal
+Exact matches the URL path byte for byte; Prefix matches by path element, so / covers the whole site.
+
+16.
+Namespace quota-v1 has a ResourceQuota team-quota. Deployment batch (3 replicas) only ever gets 1 pod scheduled.
+
+Adjust the container resources of batch so that all 3 replicas run inside the quota (the Deployment uses the Recreate strategy, so the old pod is replaced before the new ones start). Do not modify the quota and do not change the replica count. Requests and limits must stay defined for both CPU and memory.
+
+
+▶
+Watch solution · 1:12
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n quota-v1 describe quota team-quota
+kubectl -n quota-v1 set resources deploy batch --requests=cpu=100m,memory=128Mi --limits=cpu=300m,memory=256Mi
+kubectl -n quota-v1 rollout status deploy/batch
+kubectl -n quota-v1 describe quota team-quota
+A ResourceQuota is enforced at pod admission: the ReplicaSet keeps retrying and reports "exceeded quota" until the per-pod numbers times the replica count fit under hard.
+
+17
+
+In namespace exp-v1:
+
+Create a ConfigMap greeter-cfg with GREETING=hello.
+Create a Deployment greeter with 2 replicas of nginx:1.25. The container must expose port 80 under the name http and get the environment variable GREETING from the ConfigMap key GREETING (configMapKeyRef).
+Expose it with a ClusterIP Service greeter on port 8080 whose targetPort is the port name http.
+
+▶
+Watch solution · 1:38
+Guided lab highlight · YouTube
+Watch on YouTube ↗
+Copy
+kubectl -n exp-v1 create configmap greeter-cfg --from-literal=GREETING=hello
+kubectl -n exp-v1 apply -f - <<'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: greeter
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: greeter
+  template:
+    metadata:
+      labels:
+        app: greeter
+    spec:
+      containers:
+      - name: nginx
+        image: nginx:1.25
+        ports:
+        - name: http
+          containerPort: 80
+        env:
+        - name: GREETING
+          valueFrom:
+            configMapKeyRef:
+              name: greeter-cfg
+              key: GREETING
+EOF
+kubectl -n exp-v1 expose deploy greeter --port=8080 --target-port=http
+kubectl -n exp-v1 get endpoints greeter
+Targeting a port by name lets the container port change later without touching the Service.
